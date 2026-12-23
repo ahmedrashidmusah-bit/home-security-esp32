@@ -1,0 +1,4 @@
+security/secrets.h
+build/
+*.obj
+*.exe
