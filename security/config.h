@@ -11,6 +11,8 @@
 // Set these to 1 as each part arrives.
 #define USE_KEYPAD 0
 #define USE_RFID 0            // also needs the "MFRC522" library
+#define USE_PHONE 1           // the phone app. Fill in secrets.h first.
+#define USE_AWS 0             // control from anywhere. Needs the PubSubClient library.
 #define BENCH_SERIAL 1        // type the PIN in Serial Monitor. Set to 0 for the demo.
 
 // Reed switches close when the magnet is near. A cut wire reads as open.

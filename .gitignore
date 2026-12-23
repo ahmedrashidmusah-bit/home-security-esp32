@@ -1,4 +1,9 @@
-security/secrets.h
+secrets.h
+cloud/.env
+cloud/certs/
+__pycache__/
+*.pem
+*.key
 build/
 *.obj
 *.exe

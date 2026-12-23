@@ -4,6 +4,8 @@
 #include <Preferences.h>
 #include "alarm.h"
 #include "config.h"
+#include "history.h"
+#include "phone.h"
 
 #if USE_RFID
 #include <SPI.h>
@@ -12,6 +14,7 @@ MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
 #endif
 
 Alarm alarmSystem;
+Shared shared;
 Preferences store;
 String typed;
 
@@ -52,21 +55,58 @@ Readings readSensors(uint32_t now) {
   return r;
 }
 
-void record(uint32_t now, Event event) {
+void record(uint32_t now, Event event, By by = By::Sensor) {
   if (event == Event::None) return;
   Serial.printf("%lu.%03lu s  %-11s  %s\n", (unsigned long)(now / 1000),
                 (unsigned long)(now % 1000), name(alarmSystem.state()), name(event));
   // Flash wears out, so write only when the answer changes.
   const bool guarding = alarmSystem.guarding();
   if (store.getBool("armed", false) != guarding) store.putBool("armed", guarding);
-  // Next stage: queue the event here and send it over Wi-Fi from another task.
+  if (event == Event::StillLocked) return;      // the lockout is already listed
+  Hold hold;
+  shared.history.add(event, by, secondsUp());
+  shared.changed = true;
 }
 
-bool sameText(const String& a, const char* b) {
-  // Takes the same time wherever the first wrong character is.
-  uint8_t different = a.length() != strlen(b);
-  for (size_t i = 0; i < a.length() && b[i]; i++) different |= a[i] ^ b[i];
-  return different == 0;
+// Keep the history through a power cut, writing at most every five seconds.
+void saveHistory(uint32_t now) {
+  static uint32_t savedAt = 0;
+  if (now - savedAt < 5000) return;
+  static History::Saved copy;
+  {
+    Hold hold;
+    if (!shared.changed) return;
+    shared.changed = false;
+    copy = shared.history.save();
+  }
+  savedAt = now;
+  store.putBytes("history", &copy, sizeof copy);
+}
+
+void loadHistory() {
+  static History::Saved copy;
+  if (store.getBytesLength("history") != sizeof copy) return;
+  store.getBytes("history", &copy, sizeof copy);
+  Hold hold;
+  shared.history.load(copy);
+}
+
+// Tell the phone what's happening, and collect anything it asked for.
+void sharePhone(uint32_t now, const Readings& r) {
+  Ask ask;
+  {
+    Hold hold;
+    shared.status = {alarmSystem.state(), r, alarmSystem.secondsLeft(now),
+                     alarmSystem.sirenOn(), now >= PIR_WARMUP_MS};
+    ask = shared.ask;
+    shared.ask = Ask::Nothing;
+    if (!shared.history.clockKnown() && clockSet()) {
+      shared.history.clockFound(time(nullptr) - secondsUp());
+      shared.changed = true;
+    }
+  }
+  if (ask == Ask::Arm) record(now, alarmSystem.arm(now, r), By::Phone);
+  if (ask == Ask::Disarm) record(now, alarmSystem.disarm(now), By::Phone);
 }
 
 void pressKey(char key, uint32_t now, const Readings& r) {
@@ -75,7 +115,7 @@ void pressKey(char key, uint32_t now, const Readings& r) {
   } else if (key == '#') {
     const bool right = sameText(typed, ALARM_PIN);
     typed = "";
-    record(now, right ? alarmSystem.authorise(now, r) : alarmSystem.badCode(now));
+    record(now, right ? alarmSystem.authorise(now, r) : alarmSystem.badCode(now), By::Keypad);
   } else if (isDigit(key) && typed.length() < 12) {
     typed += key;
   }
@@ -118,7 +158,7 @@ void readCard(uint32_t now, const Readings& r) {
   bool known = false;
   for (const char* card : cards) known |= sameText(id, card);
   if (!known) Serial.println("Unknown card " + id);
-  record(now, known ? alarmSystem.authorise(now, r) : alarmSystem.badCode(now));
+  record(now, known ? alarmSystem.authorise(now, r) : alarmSystem.badCode(now), By::Card);
 }
 #endif
 
@@ -154,9 +194,19 @@ void setup() {
   rfid.PCD_Init();
 #endif
   store.begin("alarm", false);
-  if (store.getBool("armed", false)) alarmSystem.resumeArmed(millis());
+  loadHistory();
+  if (store.getBool("armed", false)) {
+    alarmSystem.resumeArmed(millis());
+    record(millis(), Event::Resumed, By::System);
+  }
   Serial.printf("\nReady. %s\n", name(alarmSystem.state()));
   if (sameText(ALARM_PIN, "0000")) Serial.println("Still using the example PIN. Create secrets.h.");
+#if USE_PHONE
+  phone::begin();
+#if USE_AWS
+  cloud::begin();
+#endif
+#endif
 }
 
 void loop() {
@@ -173,6 +223,8 @@ void loop() {
 #endif
   record(now, alarmSystem.update(now, r));
   digitalWrite(SIREN_PIN, alarmSystem.sirenOn());
+  sharePhone(now, r);
+  saveHistory(now);
   showState(now);
   delay(2);
 }

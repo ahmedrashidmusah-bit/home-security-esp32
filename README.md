@@ -1,8 +1,17 @@
 # Home security and intrusion alarm
 
-COE 381, project C3, Group 16. This is starter code for the ESP32.
+An ESP32 home alarm with door, window and motion sensors, a siren, and a phone app. Made for COE 381, project C3.
 
-**Tested so far:** the alarm rules pass 49 checks, and the sketch compiles for the ESP32 with and without the keypad. **Not tested:** any real sensor, relay, siren, card reader or keypad. The card reader code hasn't been compiled yet, because it needs a library that isn't installed.
+<img src="docs/app-alarm.jpg" alt="The phone app during an alarm, showing the open door and window and the recent history" width="280">
+
+**Tested so far**
+
+- The alarm and history rules pass 87 checks.
+- The sketch compiles for the ESP32, with and without the keypad, the phone app and the AWS option. With all three on, it fills 88% of the default program space.
+- The phone page works in a browser against a pretend house.
+- The AWS option passes 18 checks from page to server to MQTT to a pretend alarm, using certificates and a local broker.
+
+**Not tested:** any real sensor, relay, siren, card reader, keypad or phone alert, and the real AWS service. The card reader code hasn't been compiled, because its library isn't installed.
 
 ## Settle this first
 
@@ -18,6 +27,72 @@ The brief asks for a **keypad PIN**. The group's report proposes RFID cards inst
 6. Pull out the GPIO 32 wire (the door). You have 15 seconds to type the PIN. Pull out GPIO 33 (the window) and it alarms at once.
 
 Leave the two motion pins empty for now. The code holds them at "no movement".
+
+## The phone app
+
+The ESP32 serves the app itself, so there is nothing to install and no account to make. It shows the state, all four sensors and the last 40 events, and it can arm and disarm.
+
+**See it now, without any parts:**
+
+```
+node tools/preview.mjs
+```
+
+Open http://localhost:8090 and sign in with `practice123`. Open http://localhost:8090/house in a second tab to open doors and windows.
+
+**On the ESP32:**
+
+1. In `secrets.h`, choose an `APP_PASSWORD` of 10 or more letters and numbers. Don't reuse the door PIN.
+2. Fill in your Wi-Fi name and password. The ESP32 needs 2.4 GHz.
+3. Upload. On a phone on the same Wi-Fi, open http://alarm.local. If that doesn't open, use the address shown in Serial Monitor.
+
+**With no Wi-Fi, such as in a classroom:** leave `WIFI_NAME` empty and choose a `HOTSPOT_PASSWORD`. Join the "Home alarm" Wi-Fi on your phone and open http://192.168.4.1.
+
+**Alerts on your phone:** install the free [ntfy](https://ntfy.sh) app. Make up a long random topic name, subscribe to it, and put the same name in `ALERT_TOPIC`. Anyone who knows the name can read the alerts. If the internet is down, the ESP32 keeps the alert and sends it later.
+
+**Limits to know**
+
+- The app works on the same Wi-Fi, not from across town. For that, use the AWS option below.
+- The page uses plain HTTP on your own Wi-Fi, so someone already on that Wi-Fi could read the password. That is why it must not be the door PIN.
+- Five wrong passwords lock that phone out for a minute.
+
+## Optional: control it from anywhere with AWS
+
+```
+phone  <-->  cloud/app.py  <-->  AWS IoT Core (MQTT)  <-->  ESP32
+```
+
+**Practise on your own PC first.** Install Python and [Mosquitto](https://mosquitto.org/download/), then:
+
+```
+pip install -r cloud/requirements.txt
+```
+
+Copy `cloud/.env.example` to `cloud/.env`. Choose an `APP_PASSWORD`, set `MQTT_HOST=127.0.0.1` and `MQTT_PORT=1883`, and leave the three file names empty. Run these in two terminals:
+
+```
+python cloud/app.py
+```
+
+```
+python cloud/pretend_alarm.py
+```
+
+Open http://127.0.0.1:5000. Type `door` or `window` in the second terminal and watch the page.
+
+**Then move to AWS IoT Core.** Make one certificate for the ESP32 and another for the server.
+
+| | ESP32 | Server |
+|---|---|---|
+| Client ID | `home-alarm` | `home-alarm-server` |
+| May publish | `home/alarm/status`, `home/alarm/events` | `home/alarm/command` |
+| May subscribe | `home/alarm/command` | `home/alarm/status`, `home/alarm/events` |
+
+`cloud/policy-esp32.json` and `cloud/policy-server.json` hold these rules. Replace `REGION` and `ACCOUNT_ID` in each, then paste them into AWS. New to MQTT? Start with the two small programs in `examples/`.
+
+Put the ESP32's certificate, key and endpoint in `secrets.h`, install the **PubSubClient** library, and set `USE_AWS` to 1. Put the server's files in `cloud/certs/` and fill in `cloud/.env`.
+
+The local alarm never waits for AWS. The ESP32 also refuses any command more than 30 seconds old, so a stored "disarm" can't be used again later. If you put the server online, use HTTPS and a long password: that page can switch off the alarm.
 
 ## Wiring
 
@@ -56,9 +131,10 @@ It won't arm with the window open. Five wrong tries lock it for a minute, but ne
 | 3. Motion sensors | Works after a one-minute warm-up. Note the range and false alarms |
 | 4. Relay with an LED, then the siren | Siren stays silent through ten restarts |
 | 5. Keypad, then cards | Set `USE_KEYPAD`, then `USE_RFID`, to 1 in `config.h`. Set `BENCH_SERIAL` to 0 |
-| 6. Phone alerts, history and remote control | Unplug the router: the local alarm must still work |
+| 6. Phone app, history and alerts | Unplug the router: the local alarm must still work |
+| 7. AWS, if you want it | The phone works on mobile data with the home Wi-Fi out of reach |
 
-Steps 1 to 5 are the alarm. **Step 6 isn't written yet**, and the brief asks for it. It needs the group to choose Blynk or MQTT first. Event history currently goes only to Serial Monitor.
+Steps 1 to 6 cover the brief. The group's report names Blynk as a possible dashboard. This app does the same job without an account, so change that line in the report or agree on Blynk with the group.
 
 ## For the report
 
@@ -87,7 +163,7 @@ Be open about this limit: an RC522 card's ID can be copied, so [its library says
 | 2 | Phone alerts, history, remote control |
 | 1 | Test results, photos, report and rehearsal |
 
-Everyone should be able to explain the state table, because anyone may be asked about it.
+Everyone should be able to explain the state table above, because anyone may be asked about it.
 
 ## Run the logic tests
 

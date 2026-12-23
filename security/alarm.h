@@ -8,8 +8,9 @@
 enum class State : uint8_t { Disarmed, ExitDelay, Armed, EntryDelay, Alarm };
 
 enum class Event : uint8_t {
-  None, Arming, Armed, Disarmed, RefusedOpen, EntryStarted,
-  EntryTimeout, WindowOpened, Motion, SirenTimeout, BadCode, LockedOut
+  None, Arming, Armed, Disarmed, AlarmReset, RefusedOpen, EntryStarted,
+  EntryTimeout, WindowOpened, Motion1, Motion2, SirenTimeout, BadCode,
+  LockedOut, StillLocked, PhoneLocked, Resumed
 };
 
 struct Settings {
@@ -27,9 +28,36 @@ struct Readings {
   bool motion2 = false;
 };
 
+// Counts wrong tries. After too many in a row, everything is refused for a while.
+class TryLimit {
+ public:
+  TryLimit(uint8_t most, uint32_t waitMs) : most(most), waitMs(waitMs) {}
+
+  bool locked(uint32_t now) {
+    if (shut && now - shutAt >= waitMs) shut = false;
+    return shut;
+  }
+  // True when this wrong try is the one that locks it.
+  bool fail(uint32_t now) {
+    if (++wrong < most) return false;
+    wrong = 0;
+    shut = true;
+    shutAt = now;
+    return true;
+  }
+  void clear() { wrong = 0; }
+
+ private:
+  uint8_t most;
+  uint32_t waitMs;
+  uint32_t shutAt = 0;
+  uint8_t wrong = 0;
+  bool shut = false;
+};
+
 class Alarm {
  public:
-  explicit Alarm(Settings s = Settings()) : settings(s) {}
+  explicit Alarm(Settings s = Settings()) : settings(s), tries(s.maxBadCodes, s.lockoutMs) {}
 
   State state() const { return current; }
   bool sirenOn() const { return siren; }
@@ -38,31 +66,40 @@ class Alarm {
   // After a power cut, carry on guarding instead of waking up switched off.
   void resumeArmed(uint32_t now) { enter(State::Armed, now); }
 
+  // Whole seconds left to leave or to identify yourself, rounded up.
+  uint32_t secondsLeft(uint32_t now) const {
+    uint32_t total = 0;
+    if (current == State::ExitDelay) total = settings.exitMs;
+    if (current == State::EntryDelay) total = settings.entryMs;
+    const uint32_t passed = now - since;
+    return passed >= total ? 0 : (total - passed + 999) / 1000;
+  }
+
   // A correct PIN or an enrolled card: arm if off, otherwise switch off.
   Event authorise(uint32_t now, const Readings& r) {
-    if (lockedOut(now)) return Event::LockedOut;
-    badCodes = 0;
-    if (current != State::Disarmed) {
-      enter(State::Disarmed, now);
-      return Event::Disarmed;
-    }
+    if (tries.locked(now)) return Event::StillLocked;
+    tries.clear();
+    return current == State::Disarmed ? arm(now, r) : disarm(now);
+  }
+
+  // The phone says which one it wants, so a late tap can't do the opposite.
+  Event arm(uint32_t now, const Readings& r) {
+    if (current != State::Disarmed) return Event::None;
     if (r.windowOpen) return Event::RefusedOpen;
     enter(State::ExitDelay, now);
     return Event::Arming;
   }
 
-  Event badCode(uint32_t now) {
-    if (lockedOut(now)) return Event::LockedOut;
-    if (++badCodes < settings.maxBadCodes) return Event::BadCode;
-    badCodes = 0;
-    locked = true;
-    lockedAt = now;
-    return Event::LockedOut;
+  Event disarm(uint32_t now) {
+    if (current == State::Disarmed) return Event::None;
+    const bool wasAlarm = current == State::Alarm;
+    enter(State::Disarmed, now);
+    return wasAlarm ? Event::AlarmReset : Event::Disarmed;
   }
 
-  bool lockedOut(uint32_t now) {
-    if (locked && now - lockedAt >= settings.lockoutMs) locked = false;
-    return locked;
+  Event badCode(uint32_t now) {
+    if (tries.locked(now)) return Event::StillLocked;
+    return tries.fail(now) ? Event::LockedOut : Event::BadCode;
   }
 
   // Call this often. Subtracting times stays correct when millis() wraps.
@@ -83,7 +120,8 @@ class Alarm {
           enter(State::EntryDelay, now);
           return Event::EntryStarted;
         }
-        if (r.motion1 || r.motion2) return raise(now, Event::Motion);
+        if (r.motion1) return raise(now, Event::Motion1);
+        if (r.motion2) return raise(now, Event::Motion2);
         return Event::None;
 
       case State::EntryDelay:
@@ -116,11 +154,9 @@ class Alarm {
   }
 
   Settings settings;
+  TryLimit tries;
   State current = State::Disarmed;
   uint32_t since = 0;
-  uint32_t lockedAt = 0;
-  uint8_t badCodes = 0;
-  bool locked = false;
   bool siren = false;
 };
 
@@ -141,14 +177,19 @@ inline const char* name(Event e) {
     case Event::Arming: return "Arming, please leave";
     case Event::Armed: return "Armed";
     case Event::Disarmed: return "Disarmed";
+    case Event::AlarmReset: return "Alarm switched off";
     case Event::RefusedOpen: return "Not armed: close the window first";
-    case Event::EntryStarted: return "Door opened, waiting for a PIN or card";
-    case Event::EntryTimeout: return "ALARM: nobody disarmed in time";
+    case Event::EntryStarted: return "Door opened, countdown started";
+    case Event::EntryTimeout: return "ALARM: door opened, nobody disarmed it";
     case Event::WindowOpened: return "ALARM: window opened";
-    case Event::Motion: return "ALARM: movement";
+    case Event::Motion1: return "ALARM: movement in the living room";
+    case Event::Motion2: return "ALARM: movement in the bedroom";
     case Event::SirenTimeout: return "Siren resting, alarm still on";
     case Event::BadCode: return "Wrong PIN or card";
     case Event::LockedOut: return "Locked: too many wrong tries";
+    case Event::StillLocked: return "Still locked, wait a minute";
+    case Event::PhoneLocked: return "Phone app: too many wrong passwords";
+    case Event::Resumed: return "Power came back, still armed";
   }
   return "?";
 }
